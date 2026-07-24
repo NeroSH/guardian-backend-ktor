@@ -1,0 +1,886 @@
+openapi: 3.2.0
+
+info:
+  title: Guardian Backend API
+  version: 0.2.0
+  description: |
+    Parental-control backend for the Guardian app: parent accounts, device pairing, signed policy
+    sync, usage telemetry ingest and tamper alerts.
+
+    Written against **OpenAPI 3.2.0**, which is the first version with a `query` field on the Path
+    Item Object — `/sync/policy` answers the HTTP `QUERY` method and cannot be described in 3.0/3.1.
+    Tooling pinned to an older OpenAPI version may reject this document.
+
+    ## Roles
+
+    Every access token carries a `role` claim, and each endpoint accepts exactly one role (or both):
+
+    - `PARENT` — issued by the `/auth/*` endpoints. Scoped to a family.
+    - `DEVICE` — issued by `POST /devices/register` when a child device redeems a pairing code.
+      Scoped to a family *and* a single `deviceId`.
+
+    A token with the wrong role is rejected with `401 {"error": "unauthorized"}`, the same as a
+    missing or malformed token — the server does not distinguish the two for callers.
+
+    ## Family scoping
+
+    No endpoint takes a `familyId` parameter. The family is always derived from the token, so a
+    parent can only ever read or write their own family's policy, devices and alerts.
+
+    ## Token lifetime
+
+    Access tokens are HS384 JWTs valid for `GUARDIAN_ACCESS_TTL_MINUTES` (default 60). Refresh
+    tokens are opaque, single-use and rotated on every `/auth/refresh`. Presenting a refresh token
+    twice is treated as theft: the whole token family is revoked and the call returns
+    `403 {"error": "reauth_required"}`, meaning the user must sign in again.
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: Auth
+    description: Parent registration, sign-in, token refresh and verified-email (OTP-less) sign-in.
+  - name: Pairing
+    description: Pairing codes, child-device registration and device management.
+  - name: Sync
+    description: Signed policy pull/edit and device telemetry ingest.
+  - name: Alerts
+    description: Tamper and heartbeat alerts raised by child devices.
+
+security:
+  - parentAuth: []
+
+paths:
+
+  # ------------------------------------------------------------------ auth ---
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a parent account
+      description: |
+        Creates a parent user and a new family, then returns a token pair. The password is stored as
+        a BCrypt hash. Passwords shorter than 8 characters are rejected before any DB work.
+      operationId: register
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: Account created; parent tokens issued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '400':
+          description: Blank email or password shorter than 8 characters.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: invalid_email_or_password }
+        '409':
+          description: Email already registered.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: Email already registered }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Sign a parent in with email + password
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Signed in.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '401':
+          description: |
+            Unknown email, wrong password, or an account that has no password (created through the
+            verified-email flow). Deliberately indistinguishable.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: Invalid email or password }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Exchange a refresh token for a new token pair
+      description: |
+        Refresh tokens rotate: the presented token is consumed and a new pair is returned. Reusing an
+        already-consumed token is treated as theft and revokes the family of tokens.
+      operationId: refresh
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '200':
+          description: New token pair; the presented refresh token is now dead.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '401':
+          description: Unknown or expired refresh token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                unknown: { value: { error: Unknown refresh token } }
+                expired: { value: { error: Refresh token expired } }
+        '403':
+          description: Refresh-token reuse detected — the client must sign in again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: reauth_required }
+
+  /auth/verified-email/challenge:
+    post:
+      tags: [Auth]
+      summary: Mint a single-use nonce for the verified-email flow
+      description: |
+        Step 1 of OTP-less sign-in. The client embeds the returned `nonce` in its OpenID4VP request
+        to the Digital Credentials API, then posts the resulting credential to `/auth/verified-email`
+        together with the same nonce. The nonce is single-use and expires after
+        `GUARDIAN_VERIFIED_EMAIL_NONCE_TTL_MINUTES` (default 5).
+      operationId: verifiedEmailChallenge
+      security: []
+      responses:
+        '200':
+          description: Nonce issued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NonceChallengeResponse' }
+
+  /auth/verified-email:
+    post:
+      tags: [Auth]
+      summary: Sign in (or sign up) with a verified-email Digital Credential
+      description: |
+        Step 2 of OTP-less sign-in. The server verifies the SD-JWT presentation itself — issuer,
+        audience (`GUARDIAN_DC_CLIENT_ID`), JWKS signature, key binding and nonce — and never trusts
+        the client's own parse of the credential. On first use for an email it provisions a parent
+        user and family and returns `201`; afterwards it signs the existing parent in with `200`.
+      operationId: verifiedEmail
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerifiedEmailRequest' }
+      responses:
+        '200':
+          description: Existing parent signed in.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '201':
+          description: New parent account and family provisioned from the credential.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '400':
+          description: Blank `responseJson` or blank `nonce`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: missing_credential_or_nonce }
+        '401':
+          description: |
+            The credential failed cryptographic or policy validation. Terse on purpose: a caller
+            probing this path learns only that the credential was rejected.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: invalid_credential }
+        '422':
+          description: |
+            Either the nonce was unusable, or the credential verified but its claims are too weak to
+            provision an account on their own — in the latter case the client should fall back to
+            email + password rather than treating it as an attack.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                unknownNonce: { value: { error: unknown_nonce } }
+                nonceAlreadyUsed: { value: { error: nonce_already_used } }
+                nonceExpired: { value: { error: nonce_expired } }
+                insufficient:
+                  value:
+                    error: verification_insufficient
+                    reason: no_freshness_claim_for_non_gmail_address
+
+  # --------------------------------------------------------------- pairing ---
+
+  /pairing/codes:
+    post:
+      tags: [Pairing]
+      summary: Mint a pairing code
+      description: |
+        The parent app renders the returned code as a QR for the child device to scan. The code is
+        valid for `GUARDIAN_PAIRING_CODE_TTL_MINUTES` (default 10) and can be redeemed once.
+      operationId: createPairingCode
+      security:
+        - parentAuth: []
+      responses:
+        '200':
+          description: Code minted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PairingCodeResponse' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /devices:
+    get:
+      tags: [Pairing]
+      summary: List the child devices paired to the caller's family
+      operationId: listDevices
+      security:
+        - parentAuth: []
+      responses:
+        '200':
+          description: Devices, newest registration last.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/DeviceDto' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /devices/register:
+    post:
+      tags: [Pairing]
+      summary: Redeem a pairing code and register a child device
+      description: |
+        Unauthenticated by design — the pairing code *is* the credential. Returns device-role tokens
+        plus the policy-signing public key, which the child pins on first contact (TOFU) and uses to
+        verify every later `X-Policy-Signature`. A default policy is seeded for the family on the
+        first device registration (idempotent).
+      operationId: registerDevice
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterDeviceRequest' }
+      responses:
+        '200':
+          description: Device registered; device tokens and pinned public key returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceTokenResponse' }
+        '422':
+          description: Unknown code, or a code that is expired or already redeemed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                unknown: { value: { error: Invalid pairing code } }
+                spent: { value: { error: Code expired or already used } }
+
+  /devices/fcm-token:
+    post:
+      tags: [Pairing]
+      summary: Update the calling device's FCM token
+      description: |
+        Called by the child device whenever Firebase rotates its token, so policy-change pushes keep
+        arriving. The device is taken from the token's `deviceId` claim, never from the body.
+      operationId: updateFcmToken
+      security:
+        - deviceAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FcmTokenRequest' }
+      responses:
+        '204':
+          description: Stored.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ------------------------------------------------------------------ sync ---
+
+  /sync/policy:
+    get:
+      tags: [Sync]
+      summary: Pull the family's signed policy snapshot
+      description: |
+        Long-poll-free delta check: pass the version you already hold as `sinceVersion` and the
+        server answers `304` when nothing is newer.
+
+        The response body is signed with `SHA256withRSA` over its **exact bytes**, and the base64
+        signature is returned in the `X-Policy-Signature` header. The child verifies it against the
+        public key pinned at pairing and fails closed on mismatch — defense-in-depth beyond TLS. Do
+        not re-serialize the body before verifying.
+        Also reachable with the `QUERY` method — see below; the two share one handler.
+      operationId: getPolicy
+      security:
+        - parentAuth: []
+        - deviceAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SinceVersion'
+      responses:
+        '200':
+          $ref: '#/components/responses/SignedPolicySnapshot'
+        '304':
+          $ref: '#/components/responses/PolicyNotModified'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+    query:
+      tags: [Sync]
+      summary: Pull the family's signed policy snapshot (QUERY)
+      description: |
+        The same handler as `GET /sync/policy`, registered under the HTTP `QUERY` method as well:
+        same `sinceVersion` parameter, same signed body, same `X-Policy-Signature` header, same
+        `304`. `QUERY` is safe and idempotent like `GET`, but unlike `GET` it is defined to carry a
+        request body — so clients on stacks that forbid bodies on `GET` can reach the endpoint here.
+
+        **This implementation ignores the request body.** `sinceVersion` is still read from the query
+        string, exactly as for `GET`. Sending a body is harmless but has no effect.
+
+        `QUERY` is a newer method than most infrastructure expects, so it needs a client and a proxy
+        chain that pass it through unaltered. Fall back to `GET` when in doubt — the responses are
+        byte-identical, which matters because the signature covers the exact bytes.
+      operationId: queryPolicy
+      security:
+        - parentAuth: []
+        - deviceAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SinceVersion'
+      responses:
+        '200':
+          $ref: '#/components/responses/SignedPolicySnapshot'
+        '304':
+          $ref: '#/components/responses/PolicyNotModified'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+    post:
+      tags: [Sync]
+      summary: Edit the family's policy
+      description: |
+        Optimistic concurrency: `expectedVersion` must equal the current stored version. A stale
+        write returns `409` **with the current snapshot as the body**, so the client can rebase
+        without a second round-trip. Successful writes bump the version and push an FCM
+        `policy_stale` notification to the family's devices.
+
+        **The edit replaces the whole policy document, it does not patch it.** `appRules`,
+        `categoryRules`, `schedules` and `bonusMs` are deleted and re-inserted from the request, so
+        an omitted or empty collection *clears* that part of the policy, and a null `devicePaused`
+        resets it to `false`. Always send the full desired state — normally the snapshot you just
+        pulled, with your changes applied.
+      operationId: editPolicy
+      security:
+        - parentAuth: []
+      parameters:
+        - name: expectedVersion
+          in: query
+          required: false
+          description: Version the client believes is current. Unparsable or missing is treated as `0`.
+          schema: { type: integer, format: int64, default: 0 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyEditDto' }
+      responses:
+        '200':
+          description: Applied; the new snapshot is returned (note the bumped `version`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicySnapshotDto' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: |
+            Stale `expectedVersion`, or a concurrent write won the compare-and-set. The body is the
+            **current** snapshot — not an error object.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicySnapshotDto' }
+
+  /sync/usage:
+    post:
+      tags: [Sync]
+      summary: Ingest a batch of app-usage events
+      description: |
+        Idempotent by client-generated `eventId`, which is the primary key: events already stored are
+        skipped, so replaying a batch inserts nothing and is always safe. A successful call also
+        refreshes the device's `lastSeenAt` (the dead-man-switch input).
+      operationId: ingestUsage
+      security:
+        - deviceAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UsageBatchDto' }
+      responses:
+        '200':
+          description: Batch processed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UsageAckDto' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /sync/event:
+    post:
+      tags: [Sync]
+      summary: Report a tamper or heartbeat event
+      description: |
+        Free-form JSON object. Only `kind` is interpreted (missing or non-string `kind` is recorded
+        as `"unknown"`); the whole object is stored verbatim as the payload. Tamper kinds raise an
+        alert visible under `GET /alerts`. Recording is fire-and-forget, so `204` means accepted for
+        processing, not durably written.
+      operationId: recordEvent
+      security:
+        - deviceAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceEvent' }
+      responses:
+        '204':
+          description: Accepted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------- alerts ---
+
+  /alerts:
+    get:
+      tags: [Alerts]
+      summary: List the family's alerts
+      operationId: listAlerts
+      security:
+        - parentAuth: []
+      parameters:
+        - name: unacknowledgedOnly
+          in: query
+          required: false
+          description: |
+            When `true`, only alerts that have not been acknowledged are returned. Anything that is
+            not the string `true` is treated as `false`.
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Alerts for the caller's family.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AlertDto' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /alerts/{id}/ack:
+    post:
+      tags: [Alerts]
+      summary: Acknowledge an alert
+      operationId: acknowledgeAlert
+      security:
+        - parentAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Alert id.
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: Acknowledged (idempotent — re-acknowledging is not an error).
+        '400':
+          description: The path segment is not a valid UUID.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: bad_id }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The alert exists but belongs to another family.
+        '404':
+          description: No alert with that id.
+
+components:
+
+  securitySchemes:
+    parentAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access token with `role=PARENT`, from `/auth/login`, `/auth/register`, `/auth/refresh` or
+        `/auth/verified-email`. Send as `Authorization: Bearer <accessToken>`.
+    deviceAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access token with `role=DEVICE` and a `deviceId` claim, from `POST /devices/register`. Send
+        as `Authorization: Bearer <accessToken>`.
+
+  parameters:
+    SinceVersion:
+      name: sinceVersion
+      in: query
+      required: false
+      description: Version already held by the caller. Unparsable or missing is treated as `0`.
+      schema: { type: integer, format: int64, default: 0 }
+
+  responses:
+    Unauthorized:
+      description: Missing, malformed, expired, or wrong-role access token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: unauthorized }
+
+    # Shared by GET and QUERY /sync/policy — one handler, so the two must not drift.
+    SignedPolicySnapshot:
+      description: A snapshot strictly newer than `sinceVersion`.
+      headers:
+        X-Policy-Signature:
+          description: Base64 `SHA256withRSA` signature over the exact response bytes.
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PolicySnapshotDto' }
+
+    PolicyNotModified:
+      description: The caller's `sinceVersion` is already current (or newer). No body.
+
+  schemas:
+
+    Error:
+      type: object
+      description: Uniform error envelope. `reason` is only present on `verification_insufficient`.
+      properties:
+        error:
+          type: string
+          description: Stable machine-readable code, or a short human-readable message.
+        reason:
+          type: string
+          description: Optional detail explaining why a credential was insufficient.
+      required: [error]
+
+    # --- auth ---
+
+    RegisterRequest:
+      type: object
+      properties:
+        email: { type: string, format: email, example: parent@example.com }
+        password:
+          type: string
+          format: password
+          minLength: 8
+          description: At least 8 characters. Stored BCrypt-hashed.
+      required: [email, password]
+
+    LoginRequest:
+      type: object
+      properties:
+        email: { type: string, format: email, example: parent@example.com }
+        password: { type: string, format: password }
+      required: [email, password]
+
+    RefreshRequest:
+      type: object
+      properties:
+        refreshToken:
+          type: string
+          description: The opaque refresh token from the previous token pair. Single use.
+      required: [refreshToken]
+
+    TokenResponse:
+      type: object
+      properties:
+        accessToken:
+          type: string
+          description: HS384 JWT carrying `sub`, `familyId`, `role` and (device tokens only) `deviceId`.
+        refreshToken:
+          type: string
+          description: Opaque, single-use, rotated on every refresh.
+      required: [accessToken, refreshToken]
+
+    NonceChallengeResponse:
+      type: object
+      properties:
+        nonce:
+          type: string
+          description: Single-use value to embed in the OpenID4VP request.
+        expiresAt:
+          type: string
+          format: date-time
+          description: ISO-8601 instant, UTC.
+      required: [nonce, expiresAt]
+
+    VerifiedEmailRequest:
+      type: object
+      properties:
+        responseJson:
+          type: string
+          description: |
+            The raw `credential.credentialJson` string handed back by Credential Manager, passed
+            through unmodified. The server parses out `vp_token` and verifies the SD-JWT itself.
+        nonce:
+          type: string
+          description: The nonce from `/auth/verified-email/challenge`, echoed back.
+      required: [responseJson, nonce]
+
+    # --- pairing ---
+
+    PairingCodeResponse:
+      type: object
+      properties:
+        code: { type: string, description: Short code to render as a QR for the child device. }
+        expiresAt: { type: string, format: date-time }
+      required: [code, expiresAt]
+
+    RegisterDeviceRequest:
+      type: object
+      properties:
+        pairingCode: { type: string, description: Code scanned from the parent's QR. }
+        model: { type: string, nullable: true, example: Pixel 8 }
+        oem: { type: string, nullable: true, example: Google }
+        fcmToken:
+          type: string
+          nullable: true
+          description: Firebase token for policy-change pushes. Can be supplied later via `/devices/fcm-token`.
+      required: [pairingCode]
+
+    DeviceTokenResponse:
+      type: object
+      properties:
+        deviceId: { type: string, format: uuid }
+        accessToken: { type: string, description: Device-role access token. }
+        refreshToken: { type: string }
+        serverPublicKey:
+          type: string
+          description: |
+            Base64 X.509 (SubjectPublicKeyInfo) RSA public key. Pin this at pairing and verify every
+            `X-Policy-Signature` against it.
+      required: [deviceId, accessToken, refreshToken, serverPublicKey]
+
+    FcmTokenRequest:
+      type: object
+      properties:
+        fcmToken: { type: string }
+      required: [fcmToken]
+
+    DeviceDto:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        childUserId: { type: string, format: uuid, nullable: true }
+        model: { type: string, nullable: true }
+        oem: { type: string, nullable: true }
+        lastSeenAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Refreshed on every `POST /sync/usage`. Null until the device's first usage upload.
+        createdAt: { type: string, format: date-time }
+      required: [id, createdAt]
+
+    # --- policy ---
+
+    AppRuleDto:
+      type: object
+      description: Per-package limit. `hardBlocked` wins over any remaining quota.
+      properties:
+        packageName: { type: string, example: com.instagram.android }
+        dailyQuotaMs: { type: integer, format: int64, description: Allowed foreground time per local day, in ms. }
+        hardBlocked: { type: boolean, default: false, description: Block outright, ignoring the quota. }
+      required: [packageName, dailyQuotaMs]
+
+    CategoryRuleDto:
+      type: object
+      description: Limit applied to every package mapped to `category` by the snapshot's `categories` map.
+      properties:
+        category: { type: string, example: social }
+        dailyQuotaMs: { type: integer, format: int64 }
+        hardBlocked: { type: boolean, default: false }
+      required: [category, dailyQuotaMs]
+
+    ScheduleDto:
+      type: object
+      description: A recurring blocked window, e.g. bedtime or school hours.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: |
+            Server-assigned. On `POST /sync/policy` the schedules are re-inserted with fresh ids, so
+            the id you send is ignored and the one in the returned snapshot is the durable one.
+        dayMask:
+          type: integer
+          description: |
+            Bitmask of the weekdays the window applies to. Stored and returned verbatim — the server
+            never interprets it, so the bit convention is agreed between the parent app and the
+            enforcing device.
+        startMin: { type: integer, description: Start, minutes from local midnight (0–1439). }
+        endMin: { type: integer, description: End, minutes from local midnight. }
+      required: [id, dayMask, startMin, endMin]
+
+    PolicySnapshotDto:
+      type: object
+      description: |
+        The complete policy for a family at one version. Served as the signed body of
+        `GET /sync/policy` — verify `X-Policy-Signature` over the bytes as received.
+      properties:
+        version:
+          type: integer
+          format: int64
+          description: Monotonic per family; bumped on every successful edit. Pass back as `sinceVersion`.
+        devicePaused: { type: boolean, description: Master switch — when true, enforcement is suspended. }
+        appRules:
+          type: array
+          items: { $ref: '#/components/schemas/AppRuleDto' }
+        categoryRules:
+          type: array
+          items: { $ref: '#/components/schemas/CategoryRuleDto' }
+        schedules:
+          type: array
+          items: { $ref: '#/components/schemas/ScheduleDto' }
+        bonusMs:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+          description: Extra allowance keyed by package name, in ms. Added on top of that package's quota.
+        whitelist:
+          type: array
+          items: { type: string }
+          description: |
+            Package names that are never blocked (dialer, settings, this app). Currently a server-side
+            constant — read-only, and not editable through `POST /sync/policy`.
+          example: [com.android.dialer, com.google.android.dialer, com.android.settings, com.guardian]
+        categories:
+          type: object
+          additionalProperties: { type: string }
+          description: |
+            Package name → category, used to resolve `categoryRules` on the device. Currently a
+            server-side constant — read-only, and not editable through `POST /sync/policy`.
+          example: { com.instagram.android: social, com.google.android.youtube: video, com.roblox.client: games }
+      required: [version, devicePaused, appRules, categoryRules, schedules, bonusMs, whitelist]
+
+    PolicyEditDto:
+      type: object
+      description: |
+        A parent's edit. Every field is optional to send, but the write is a **full replacement**:
+        whatever is absent is cleared, not preserved. `whitelist` and `categories` are not part of
+        the edit — they are server-side constants.
+      properties:
+        appRules:
+          type: array
+          items: { $ref: '#/components/schemas/AppRuleDto' }
+        categoryRules:
+          type: array
+          items: { $ref: '#/components/schemas/CategoryRuleDto' }
+        schedules:
+          type: array
+          items: { $ref: '#/components/schemas/ScheduleDto' }
+        devicePaused:
+          type: boolean
+          nullable: true
+          description: Null leaves the current value unchanged.
+        bonusMs:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+
+    # --- telemetry ---
+
+    UsageEventDto:
+      type: object
+      description: One foreground session of one package, as measured on the device.
+      properties:
+        eventId:
+          type: string
+          description: Client-generated idempotency key. Re-sending the same id is a no-op.
+        packageName: { type: string, example: com.instagram.android }
+        startTs: { type: integer, format: int64, description: Session start, epoch millis. }
+        endTs: { type: integer, format: int64, description: Session end, epoch millis. }
+        foregroundMs:
+          type: integer
+          format: int64
+          description: Measured foreground time. Not necessarily `endTs - startTs` (the screen may have slept).
+        localDay:
+          type: string
+          description: The device's local day the session is billed to, `YYYY-MM-DD`.
+          example: '2026-07-23'
+        bootId:
+          type: string
+          description: Identifies the boot session, so clock changes across reboots can be detected.
+      required: [eventId, packageName, startTs, endTs, foregroundMs, localDay, bootId]
+
+    UsageBatchDto:
+      type: object
+      properties:
+        schemaVersion: { type: integer, description: Telemetry schema version the device wrote. }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/UsageEventDto' }
+      required: [schemaVersion, events]
+
+    UsageAckDto:
+      type: object
+      properties:
+        accepted:
+          type: array
+          items: { type: string }
+          description: |
+            Every `eventId` in the request, echoed back — ids that were already stored are
+            acknowledged too, since re-sending them is a no-op. The client can drop all of them from
+            its outbox.
+      required: [accepted]
+
+    DeviceEvent:
+      type: object
+      description: |
+        Free-form tamper/heartbeat event. Only `kind` is read by the server; every other property is
+        kept as part of the stored payload.
+      properties:
+        kind:
+          type: string
+          description: Event discriminator. Missing or non-string values are recorded as `unknown`.
+          example: tamper_admin_disabled
+      additionalProperties: true
+
+    # --- alerts ---
+
+    AlertDto:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        deviceId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The device that raised it; null for family-level alerts.
+        kind: { type: string, example: tamper_admin_disabled }
+        payload:
+          type: string
+          description: The originating event object, stored as a raw JSON string.
+        createdAt: { type: string, format: date-time }
+        acknowledged: { type: boolean }
+      required: [id, kind, payload, createdAt, acknowledged]

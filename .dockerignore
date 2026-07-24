@@ -1,0 +1,30 @@
+# --- secrets (committed in repo — never bake into image) ---
+guardianapp-app.json
+*firebase-adminsdk*.json
+*-firebase-*.json
+
+# --- build output / caches ---
+build/
+.gradle/
+.kotlin/
+
+# --- runtime data (H2 db, stale sqlite artifacts) ---
+data/
+guardian.db
+guardian.db-shm
+guardian.db-wal
+
+# --- vcs / IDE / docs ---
+.git/
+.gitignore
+.idea/
+*.iml
+*.md
+plans/
+
+# --- misc local ---
+run.sh
+Dockerfile*
+docker-compose.yml
+.dockerignore
+.env

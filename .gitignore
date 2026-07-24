@@ -1,0 +1,39 @@
+# --- secrets / credentials (NEVER commit) ---
+*firebase-adminsdk*.json
+*-firebase-*.json
+guardianapp-app.json
+guardianapp-*.json
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+.env
+.env.*
+
+# --- runtime data (H2 / SQLite) ---
+data/
+guardian.db
+guardian.db-shm
+guardian.db-wal
+*.db
+*.db-shm
+*.db-wal
+
+# --- build output / caches ---
+build/
+.gradle/
+.kotlin/
+
+# --- IDE ---
+.idea/
+*.iml
+*.ipr
+*.iws
+.claude/settings.local.json
+.mcp.json
+
+# --- OS ---
+.DS_Store
+**/.DS_Store
+Thumbs.db

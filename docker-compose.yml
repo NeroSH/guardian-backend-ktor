@@ -1,0 +1,17 @@
+services:
+  guardian:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      GUARDIAN_JWT_SECRET: "${GUARDIAN_JWT_SECRET:?set a real secret}"
+      GUARDIAN_SIGNING_SEED: "${GUARDIAN_SIGNING_SEED:?set a real seed}"
+      GUARDIAN_FCM_CREDENTIALS: "/app/creds/fcm.json"
+    volumes:
+      - ./data:/app/data                              # H2 persistence (matches ./data hardcode)
+      - ./guardianapp-app.json:/app/creds/fcm.json:ro # mount creds, NOT baked in
+    restart: unless-stopped
